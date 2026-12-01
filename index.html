@@ -335,7 +335,7 @@
     <textarea id="attendanceReason" rows="3" placeholder="이유를 입력하세요"></textarea>
     <div class="modal-actions">
       <button class="action-btn close-btn" onclick="closeAttendanceModal()">취소</button>
-      <button class="action-btn btn-blue" onclick="submitAttendance()">저장</button>
+      <button class="action-btn btn-blue" id="attSaveBtn" onclick="submitAttendance()">등록</button>
     </div>
   </div>
 </div>
@@ -378,9 +378,18 @@ window.currentRawNotice = ""; window.currentRawAttendance = ""; window.currentRa
 const today = new Date(); const todayStr = today.getFullYear()+"-"+String(today.getMonth()+1).padStart(2,'0')+"-"+String(today.getDate()).padStart(2,'0');
 document.getElementById('todayDate').innerText = `${today.getFullYear()}년 ${today.getMonth()+1}월 ${today.getDate()}일 ${'일월화수목금토'.charAt(today.getDay())}요일`;
 window.onload = () => { fetchNotice(); fetchSuggestionCount(); setInterval(fetchSuggestionCount, 30000); };
+// 서버가 응답하지 않아도 끝없이 기다리지 않도록 시간 제한을 둔다.
+const REQUEST_TIMEOUT_MS = 30000;
+function fetchT(url, options) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS) : null;
+  return fetch(url, Object.assign({}, options || {}, ctrl ? { signal: ctrl.signal } : {}))
+    .finally(() => { if (timer) clearTimeout(timer); });
+}
+const isTimeout = err => !!err && err.name === 'AbortError';
 function esc(value) { const d=document.createElement('div'); d.textContent=value==null?'':String(value); return d.innerHTML; }
-function fetchNotice() { const date=todayStr; ['noticeContent','attendanceContent','homeworkContent'].forEach(id=>document.getElementById(id).innerText='불러오는 중... ⏳'); fetch(GAS_URL+'?action=getNotice&date='+encodeURIComponent(date)).then(res=>res.json()).then(data=>{ window.currentRawNotice=data.notice||''; window.currentRawAttendance=data.attendance||''; window.currentRawHomework=data.homework||''; window.currentAttendanceDocuments=data.attendanceDocuments||[]; document.getElementById('noticeContent').innerText=window.currentRawNotice||'입력된 전달사항이 없습니다. 😊'; renderAttendanceDocuments(); renderHomework(); }).catch(()=>{ ['noticeContent','attendanceContent','homeworkContent'].forEach(id=>document.getElementById(id).innerText='데이터를 불러오지 못했습니다.'); }); }
-function fetchSuggestionCount() { fetch(GAS_URL+'?action=getSuggestionCount').then(res=>res.json()).then(data=>{ const box=document.getElementById('pendingSuggestionStars'); const count=Number(data.uncheckedCount)||0; box.textContent=count?' '+'★'.repeat(count):''; box.title=count?'처리하지 않은 건의사항 '+count+'개':''; }).catch(()=>{}); }
+function fetchNotice() { const date=todayStr; ['noticeContent','attendanceContent','homeworkContent'].forEach(id=>document.getElementById(id).innerText='불러오는 중... ⏳'); fetchT(GAS_URL+'?action=getNotice&date='+encodeURIComponent(date)).then(res=>res.json()).then(data=>{ window.currentRawNotice=data.notice||''; window.currentRawAttendance=data.attendance||''; window.currentRawHomework=data.homework||''; window.currentAttendanceDocuments=data.attendanceDocuments||[]; document.getElementById('noticeContent').innerText=window.currentRawNotice||'입력된 전달사항이 없습니다. 😊'; renderAttendanceDocuments(); renderHomework(); }).catch(()=>{ ['noticeContent','attendanceContent','homeworkContent'].forEach(id=>document.getElementById(id).innerText='데이터를 불러오지 못했습니다.'); }); }
+function fetchSuggestionCount() { fetchT(GAS_URL+'?action=getSuggestionCount').then(res=>res.json()).then(data=>{ const box=document.getElementById('pendingSuggestionStars'); const count=Number(data.uncheckedCount)||0; box.textContent=count?' '+'★'.repeat(count):''; box.title=count?'처리하지 않은 건의사항 '+count+'개':''; }).catch(()=>{}); }
 function formatDisplayDate(value) {
   const text = String(value || '').trim();
   const match = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -520,12 +529,48 @@ function renderHomework() {
   box.innerHTML = html;
 }
 
-function postDataToGAS(dataObj,successMsg,afterRequest) { fetch(GAS_URL,{method:'POST',body:JSON.stringify(Object.assign({},dataObj,{token:getToken()}))}).then(res=>res.json()).then(res=>{if(handleAuthError(res))return;if(res.status==='success'){alert('✅ '+successMsg);if(afterRequest)afterRequest();if(['saveNotice','addHomework','updateHomework','deleteHomework','addAttendance','updateAttendance','deleteAttendance'].includes(dataObj.action))fetchNotice();}else alert('❌ '+(res.message||'저장 실패'));}).catch(()=>{alert('✅ 저장이 요청되었습니다. 잠시 후 새로고침해 주세요.');setTimeout(()=>{if(afterRequest)afterRequest();fetchNotice();},1000);}); }
+// busyBtn을 주면 기다리는 동안 버튼을 막고 busyLabel(예: '등록 중...')을 보여 준다.
+function postDataToGAS(dataObj, successMsg, afterRequest, busyBtn, busyLabel) {
+  if (busyBtn) {
+    if (busyBtn.disabled) return;                  // 두 번 눌러 두 번 저장되는 것 방지
+    busyBtn.dataset.label = busyBtn.innerText;
+    busyBtn.disabled = true;
+    busyBtn.style.opacity = '0.7';
+    busyBtn.innerText = '⏳ ' + (busyLabel || '저장 중...');
+  }
+  const done = () => {
+    if (!busyBtn) return;
+    busyBtn.disabled = false;
+    busyBtn.style.opacity = '';
+    busyBtn.innerText = busyBtn.dataset.label || busyBtn.innerText;
+  };
+  fetchT(GAS_URL, { method: 'POST', body: JSON.stringify(Object.assign({}, dataObj, { token: getToken() })) })
+    .then(res => res.json())
+    .then(res => {
+      done();
+      if (handleAuthError(res)) return;
+      if (res.status === 'success') {
+        alert('✅ ' + successMsg);
+        if (afterRequest) afterRequest();
+        fetchNotice();
+      } else {
+        alert('❌ ' + (res.message || '저장 실패'));
+      }
+    })
+    .catch(err => {
+      done();
+      alert(isTimeout(err)
+        ? '⚠️ 서버 응답이 30초 넘게 없어요. 저장되었을 수도 있으니 다시 누르기 전에 화면에서 먼저 확인해 주세요.'
+        : '⚠️ 서버 응답을 받지 못했어요. 저장되었을 수도 있으니 화면에서 먼저 확인해 주세요.');
+      if (afterRequest) afterRequest();
+      fetchNotice();
+    });
+}
 function openDownloadModal(){document.getElementById('downloadModal').style.display='block';} function closeDownloadModal(){document.getElementById('downloadModal').style.display='none';}
 function postJSON(payload) {
-  return fetch(GAS_URL, { method: 'POST', body: JSON.stringify(Object.assign({}, payload, { token: getToken() })) })
+  return fetchT(GAS_URL, { method: 'POST', body: JSON.stringify(Object.assign({}, payload, { token: getToken() })) })
     .then(res => res.json())
-    .catch(() => ({ status: 'unreachable' }));
+    .catch(err => ({ status: isTimeout(err) ? 'timeout' : 'unreachable' }));
 }
 function homeworkLinesArray() { return String(window.currentRawHomework || '').replace(/\r\n/g, '\n').split('\n'); }
 function homeworkTextWithout(item) {
@@ -607,7 +652,7 @@ function deleteHomeworkByIndex(index) {
     '삭제되었습니다.'
   );
 }
-function openAttendanceModal(item){document.getElementById('attendanceEditId').value=item?item.id:'';document.getElementById('attendanceName').value=item?item.name:'';document.getElementById('attendanceStartDate').value=item?item.startDate:todayStr;document.getElementById('attendanceEndDate').value=item?item.endDate:todayStr;document.getElementById('attendanceType').value=item?item.absenceType:'인정결석';document.getElementById('attendanceReason').value=item?item.reason:'';document.getElementById('attendanceModal').style.display='block';} 
+function openAttendanceModal(item){document.getElementById('attendanceEditId').value=item?item.id:'';document.getElementById('attendanceName').value=item?item.name:'';document.getElementById('attendanceStartDate').value=item?item.startDate:todayStr;document.getElementById('attendanceEndDate').value=item?item.endDate:todayStr;document.getElementById('attendanceType').value=item?item.absenceType:'인정결석';document.getElementById('attendanceReason').value=item?item.reason:'';const sb=document.getElementById('attSaveBtn');if(!sb.disabled)sb.innerText=item?'수정':'등록';document.getElementById('attendanceModal').style.display='block';} 
 // ===== 선생님 확인 =====
 // 비밀번호는 이 파일에 없습니다. Apps Script(서버)가 확인하고 '입장권(token)'을 줍니다.
 // 입장권은 이 탭을 닫을 때까지(서버 기준 최대 6시간) 유지되어 매번 비밀번호를 묻지 않습니다.
@@ -641,11 +686,11 @@ document.getElementById('pwForm').onsubmit = async e => {
   if (!input.value) { err.textContent = '비밀번호를 입력해 주세요.'; return; }
   btn.disabled = true; btn.innerText = '확인 중…';
   try {
-    const res = await fetch(GAS_URL, { method: 'POST', body: JSON.stringify({ action: 'teacherLogin', password: input.value }) }).then(r => r.json());
+    const res = await fetchT(GAS_URL, { method: 'POST', body: JSON.stringify({ action: 'teacherLogin', password: input.value }) }).then(r => r.json());
     if (res.status === 'success' && res.token) { setToken(res.token); closePwModal(true); }
     else { err.textContent = res.message || '비밀번호가 틀렸습니다.'; input.select(); }
   } catch (e2) {
-    err.textContent = '서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.';
+    err.textContent = isTimeout(e2) ? '서버 응답이 너무 늦어요. 잠시 후 다시 시도해 주세요.' : '서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.';
   } finally {
     btn.disabled = false; btn.innerText = '확인';
   }
@@ -654,7 +699,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && document.g
 
 async function openAttendanceWithPassword(){if(!(await checkTeacherPassword()))return;openAttendanceModal();}
 function closeAttendanceModal(){document.getElementById('attendanceModal').style.display='none';}
-function submitAttendance(){const id=document.getElementById('attendanceEditId').value,name=document.getElementById('attendanceName').value.trim(),startDate=document.getElementById('attendanceStartDate').value,endDate=document.getElementById('attendanceEndDate').value,absenceType=document.getElementById('attendanceType').value,reason=document.getElementById('attendanceReason').value.trim();if(!name||!startDate||!endDate||!reason){alert('이름, 기간, 결석 종류, 이유를 모두 입력해주세요.');return;}if(endDate<startDate){alert('종료일은 시작일보다 빠를 수 없습니다.');return;}postDataToGAS({action:id?'updateAttendance':'addAttendance',id:id,name:name,startDate:startDate,endDate:endDate,absenceType:absenceType,reason:reason},id?'출결 서류가 수정되었습니다.':'출결 서류가 등록되었습니다.',closeAttendanceModal);}
+function submitAttendance(){const id=document.getElementById('attendanceEditId').value,name=document.getElementById('attendanceName').value.trim(),startDate=document.getElementById('attendanceStartDate').value,endDate=document.getElementById('attendanceEndDate').value,absenceType=document.getElementById('attendanceType').value,reason=document.getElementById('attendanceReason').value.trim();if(!name||!startDate||!endDate||!reason){alert('이름, 기간, 결석 종류, 이유를 모두 입력해주세요.');return;}if(endDate<startDate){alert('종료일은 시작일보다 빠를 수 없습니다.');return;}postDataToGAS({action:id?'updateAttendance':'addAttendance',id:id,name:name,startDate:startDate,endDate:endDate,absenceType:absenceType,reason:reason},id?'출결 서류가 수정되었습니다.':'출결 서류가 등록되었습니다.',closeAttendanceModal,document.getElementById('attSaveBtn'),id?'수정 중...':'등록 중...');}
 async function editAttendance(id){const item=window.currentAttendanceDocuments.find(x=>String(x.id)===String(id));if(!item)return;if(!(await checkTeacherPassword()))return;openAttendanceModal(item);} async function deleteAttendance(id){if(!(await checkTeacherPassword()))return;if(!confirm('이 출결 서류를 삭제하시겠습니까?'))return;postDataToGAS({action:'deleteAttendance',id:id},'출결 서류가 삭제되었습니다.');}
 // ===== 익명 건의함: 중복 제출 방지 =====
 let isSendingSuggestion = false;
@@ -688,15 +733,17 @@ function sendSuggestion(){
     isSendingSuggestion=false; setSuggestionSending(false);
     alert(msg); fetchSuggestionCount();
   };
-  fetch(GAS_URL,{method:'POST',body:JSON.stringify({action:'saveSuggestion',name:name,content:content})})
+  fetchT(GAS_URL,{method:'POST',body:JSON.stringify({action:'saveSuggestion',name:name,content:content})})
     .then(res=>res.json())
     .then(res=>{
       if(res.status==='success') finishOk('✅ 선생님께 건의사항이 잘 도착했습니다!');
       else{isSendingSuggestion=false;setSuggestionSending(false);alert('❌ '+(res.message||'전송 실패. 다시 시도해 주세요.'));}
     })
-    .catch(()=>{
+    .catch(err=>{
       // 응답을 못 읽어도 실제로는 저장된 경우가 많으므로 재전송 유도하지 않음
-      finishOk('✅ 건의사항이 전송되었습니다. (다시 누르지 않아도 돼요!)');
+      finishOk(isTimeout(err)
+        ? '⚠️ 서버 응답이 늦어요. 이미 전달되었을 수 있으니 바로 다시 보내지 말고 잠시 후 확인해 주세요.'
+        : '✅ 건의사항이 전송되었습니다. (다시 누르지 않아도 돼요!)');
     });
 }
 
@@ -732,7 +779,7 @@ async function saveTeacherNotice() {
   if (res.status === 'success') {
     alert('✅ ' + formatPeriod(startDate, endDate) + ' 전달사항이 저장되었습니다!');
     closeTeacherModal();
-  } else if (res.status === 'unreachable') {
+  } else if (res.status === 'unreachable' || res.status === 'timeout') {
     alert('⚠️ 서버 응답을 받지 못했습니다. 잠시 후 새로고침해서 저장되었는지 확인해 주세요.');
     closeTeacherModal();
   } else {
